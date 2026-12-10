@@ -231,8 +231,10 @@ _CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
 
 DEFAULT_PREPROCESS = {
     "enabled": False,
+    "delex": False,                 # entities -> ENT1.. (works even when enabled is False; see delexicalize_*)
     "underscores_to_spaces": True,  # Leach_Choutura -> Leach Choutura (matches text form)
     "split_relations": True,        # birthPlace -> birth place
+    "leading_space": False,         # " Cedar Institute | ..." so the first name token matches its text form
 }
 
 
@@ -259,10 +261,105 @@ def preprocess_triples(triples, config=None):
             obj = re.sub(r"\s+", " ", obj.replace("_", " ")).strip()
         if cfg["split_relations"]:
             relation = _CAMEL.sub(" ", relation).replace("_", " ").lower()
-        out.append(_join([subject or parts[0], relation or parts[1], obj or parts[2]]))
+        line = _join([subject or parts[0], relation or parts[1], obj or parts[2]])
+        out.append(" " + line if cfg["leading_space"] else line)
     return out
 
 
 def preprocess_records(records, config=None):
-    """Return copies of records with ``preprocess_triples`` applied to the triples."""
+    """Return copies of records with ``preprocess_triples`` applied to the triples.
+
+    With ``delex: true`` the triples and references are delexicalized first
+    (independent of ``enabled``); SFTTrainer.generate() relexicalizes outputs.
+    """
+    if (config or {}).get("delex"):
+        records = delexicalize_records(records, {"enabled": True})
     return [dict(record, triples=preprocess_triples(record["triples"], config)) for record in records]
+
+
+# ---------------------------------------------------------------------------
+# Delexicalization: entities -> ENT1, ENT2, ... in triples and references.
+# The model writes placeholders; relexicalize() puts the names back, so unseen
+# test names never have to be spelled by the model.
+# ---------------------------------------------------------------------------
+DEFAULT_DELEX = {"enabled": False, "placeholder": "ENT"}
+_LITERAL_NUM = re.compile(r"^[\"']?[-+−]?\d")  # 178.0 (centimetres), "1999-05-01", 3500.0: kept lexical
+
+
+def _entity_text(entity):
+    """Surface form of a triple entity: underscores -> spaces, outer quotes removed."""
+    text = entity.strip()
+    if len(text) >= 2 and text[0] == text[-1] == '"':
+        text = text[1:-1]
+    return re.sub(r"\s+", " ", text.replace("_", " ")).strip()
+
+
+def _short_text(entity):
+    """Text form without a trailing disambiguator: 'Olympic Stadium (Athens)' -> 'Olympic Stadium'."""
+    return re.sub(r"\s*\([^()]*\)\s*$", "", _entity_text(entity)).strip() or _entity_text(entity)
+
+
+def delex_entities(triples):
+    """Ordered list of delexicalized entities (subjects/objects, numbers and dates kept as-is)."""
+    entities = []
+    for triple in triples:
+        parts = _split(triple)
+        if not parts:
+            continue
+        for entity in (parts[0], parts[2]):
+            if entity and not _NUMERIC.match(entity) and not _LITERAL_NUM.match(entity) and entity not in entities:
+                entities.append(entity)
+    return entities
+
+
+def delexicalize_triples(triples, config=None):
+    """Return (delexicalized triples, {placeholder: entity})."""
+    cfg = {**DEFAULT_DELEX, **(config or {})}
+    entities = delex_entities(triples)
+    mapping = {f"{cfg['placeholder']}{i + 1}": e for i, e in enumerate(entities)}
+    back = {e: p for p, e in mapping.items()}
+    out = []
+    for triple in triples:
+        parts = _split(triple)
+        if not parts:
+            out.append(triple)
+            continue
+        out.append(_join([back.get(parts[0], parts[0]), parts[1], back.get(parts[2], parts[2])]))
+    return out, mapping
+
+
+def _variants(entity):
+    full, short = _entity_text(entity), _short_text(entity)
+    forms = {full, short, full.replace(".", ""), short.replace(".", "")}
+    return [f for f in forms if len(f) >= 2]
+
+
+def delexicalize_text(text, mapping):
+    """Replace mentions of the mapped entities in a reference (longest match first, case-insensitive)."""
+    pairs = sorted(((v, p) for p, e in mapping.items() for v in _variants(e)), key=lambda x: -len(x[0]))
+    for variant, placeholder in pairs:
+        text = re.sub(r"(?<![\w])" + re.escape(variant) + r"(?![\w])", placeholder, text, flags=re.IGNORECASE)
+    return text
+
+
+def delexicalize_record(record, config=None):
+    triples, mapping = delexicalize_triples(record["triples"], config)
+    refs = [delexicalize_text(r, mapping) for r in record.get("references", [])]
+    return dict(record, triples=triples, references=refs)
+
+
+def delexicalize_records(records, config=None):
+    if not (config or {}).get("enabled"):
+        return records
+    return [delexicalize_record(r, config) for r in records]
+
+
+def relexicalize(text, mapping):
+    """Placeholders back to entity text (disambiguators dropped), highest index first (ENT12 before ENT1)."""
+    for placeholder in sorted(mapping, key=lambda p: -len(p)):
+        text = re.sub(re.escape(placeholder) + r"(?!\d)", lambda m, e=mapping[placeholder]: _short_text(e), text)
+    if mapping:  # a placeholder index the input does not have: use the last entity rather than leave "ENT5"
+        prefix = re.match(r"\D+", next(iter(mapping))).group(0)
+        last = _short_text(mapping[sorted(mapping, key=lambda p: int(p[len(prefix):]))[-1]])
+        text = re.sub(re.escape(prefix) + r"\d+", lambda m: last, text)
+    return re.sub(r"\.\.(?!\.)", ".", text)

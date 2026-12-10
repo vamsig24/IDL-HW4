@@ -12,7 +12,7 @@ from tqdm.auto import tqdm
 from .base_trainer import BaseTrainer
 from ..decoding.sequence_generator import SequenceGenerator
 from ..utils.webnlg import format_webnlg_prompt, score_webnlg
-from ..data.augment import normalize_triples, preprocess_triples
+from ..data.augment import delexicalize_triples, normalize_triples, preprocess_triples, relexicalize
 
 
 class SFTTrainer(BaseTrainer):
@@ -226,7 +226,12 @@ class SFTTrainer(BaseTrainer):
         predictions = []
         for record in tqdm(records, dynamic_ncols=True, leave=False, desc="[Generating SFT]"):
             triples = record["triples"]
+            # Delexicalization: entities -> ENT1.. in the prompt, names restored after decoding.
+            delex = self.config.get("delex") or {}
             pre = self.config.get("preprocess") or {}
+            mapping = None
+            if delex.get("enabled", False) or pre.get("delex", False):
+                triples, mapping = delexicalize_triples(normalize_triples(triples), delex)
             if pre.get("enabled", False):
                 triples = preprocess_triples(triples, pre)
             elif gen.get("normalize_inputs", False):
@@ -267,7 +272,8 @@ class SFTTrainer(BaseTrainer):
             eos_positions = (generated == eos_id).nonzero()
             if len(eos_positions) > 0:
                 generated = generated[:eos_positions[0].item()]
-            predictions.append(self.tokenizer.decode(generated.tolist()).strip())
+            text = self.tokenizer.decode(generated.tolist()).strip()
+            predictions.append(relexicalize(text, mapping) if mapping else text)
         return predictions
 
     def _copy_bias_vector(self, triples, value):
