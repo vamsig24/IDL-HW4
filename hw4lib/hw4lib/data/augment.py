@@ -77,10 +77,18 @@ class _Vocab:
             match = re.search(r"_\(([^()]+)\)$", entity)
             if match:
                 disambig[match.group(1)] += 1
-        # Words written in lowercase in references are ordinary English
-        # (house music, fried chicken, fighter pilot): never rename them.
-        lower_text = Counter(word for record in records for ref in record["references"]
-                             for word in _WORD.findall(ref) if word.islower())
+        # Words written in lowercase in the TRIPLES are ordinary English
+        # (Fried_chicken, House_music, Fighter_pilot) and so are relation words
+        # (birthPlace -> birth, place): never rename them. Built from triples
+        # only, so references never decide what gets renamed.
+        lower_text = Counter()
+        for record in records:
+            for triple in record["triples"]:
+                parts = _split(triple)
+                if parts:
+                    lower_text.update(w for e in (parts[0], parts[2])
+                                      for w in _WORD.findall(e) if w.islower())
+                    lower_text.update(w.lower() for w in _WORD.findall(_CAMEL.sub(" ", parts[1])))
         english = {w for w, n in lower_text.items() if n >= 2}
         # Frequent words (Airport, University, River, F, C, ...) carry meaning; keep them.
         self.common = {w for w, n in per_word.items() if n >= common_min_entities}
